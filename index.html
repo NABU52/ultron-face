@@ -1,0 +1,2282 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var name = first instanceof Error ? getErrorDetails(first).name : 'ConsoleLoggedError';
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true" data-gemini-inline-edit="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  document.addEventListener('input', function(event) {
+    var target = event.target;
+    if (
+      target &&
+      (target.isContentEditable === true ||
+        (typeof target.hasAttribute === 'function' && target.hasAttribute('contenteditable')))
+    ) {
+      if (!document.documentElement) {
+        return;
+      }
+      var clonedDoc = document.cloneNode(true);
+      var injectedScripts = clonedDoc.querySelectorAll('[data-bard-client-injected="true"]');
+      for (var i = 0; i < injectedScripts.length; i++) {
+        if (injectedScripts[i].parentNode) {
+          injectedScripts[i].parentNode.removeChild(injectedScripts[i]);
+        }
+      }
+      window.parent.postMessage(
+        {
+          type: 'inlineEdit',
+          html: '<!DOCTYPE html>\n' + clonedDoc.documentElement.outerHTML
+        },
+        '*'
+      );
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>ULTRON-AI — Fullscreen Smart Face OS</title>
+    <!-- Tailwind CSS for clean mobile-first overlays -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&amp;family=JetBrains+Mono:wght@500;700&amp;family=Orbitron:wght@700;900&amp;display=swap" rel="stylesheet">
+    <style>
+        * {
+            box-sizing: border-box;
+            -webkit-tap-highlight-color: transparent;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        input, textarea {
+            user-select: text;
+            -webkit-user-select: text;
+        }
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #000000;
+            color: #f1f5f9;
+            font-family: 'Inter', sans-serif;
+            touch-action: manipulation;
+        }
+        .font-hud { font-family: 'Orbitron', sans-serif; }
+        .font-mono-tech { font-family: 'JetBrains Mono', monospace; }
+
+        /* Pure OLED Fullscreen Visor Container */
+        #visor-stage {
+            position: fixed;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            background: radial-gradient(circle at 50% 44%, #061326 0%, #01040a 62%, #000000 100%);
+            overflow: hidden;
+        }
+        /* Subtle CRT/OLED Visor Scanlines */
+        #visor-stage::after {
+            content: "";
+            position: absolute;
+            inset: 0;
+            background: repeating-linear-gradient(
+                0deg,
+                rgba(255, 255, 255, 0.022) 0px,
+                rgba(255, 255, 255, 0.022) 1px,
+                transparent 1px,
+                transparent 4px
+            );
+            pointer-events: none;
+            z-index: 4;
+        }
+
+        /* 100% Fullscreen Eye Canvas */
+        #face-canvas {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
+            z-index: 2;
+        }
+
+        /* Animated Floating Greeting Hologram (HI! 👋 / HELLO! 👋) */
+        @keyframes popFloat {
+            0%   { opacity: 0; transform: translate(-50%, 16px) scale(0.75); }
+            15%  { opacity: 1; transform: translate(-50%, 0px) scale(1.06); }
+            30%  { transform: translate(-50%, -4px) scale(1); }
+            85%  { opacity: 1; transform: translate(-50%, -6px) scale(1); }
+            100% { opacity: 0; transform: translate(-50%, -18px) scale(0.92); }
+        }
+        .badge-animate {
+            animation: popFloat 3.4s ease forwards;
+        }
+
+        /* Glassmorphic Controls */
+        .glass-hud {
+            background: rgba(7, 13, 26, 0.78);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            border: 1px solid rgba(56, 189, 248, 0.28);
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+        }
+
+        /* Listening Pulse Animation */
+        @keyframes micRipple {
+            0%   { transform: scale(1); opacity: 0.75; }
+            100% { transform: scale(2.1); opacity: 0; }
+        }
+        .mic-ripple {
+            animation: micRipple 1.5s cubic-bezier(0, 0.2, 0.8, 1) infinite;
+        }
+
+        /* Auto-hide helper for distraction-free visor mode */
+        .hud-fade {
+            transition: opacity 0.35s ease, transform 0.35s ease;
+        }
+        .hud-hidden {
+            opacity: 0 !important;
+            pointer-events: none !important;
+        }
+    </style>
+<style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.pointer-events-none{pointer-events:none}.pointer-events-auto{pointer-events:auto}.fixed{position:fixed}.absolute{position:absolute}.relative{position:relative}.inset-0{inset:0px}.bottom-10{bottom:2.5rem}.left-1\/2{left:50%}.left-2\.5{left:0.625rem}.left-4{left:1rem}.right-2\.5{right:0.625rem}.right-4{right:1rem}.top-16{top:4rem}.top-2\.5{top:0.625rem}.top-\[12\%\]{top:12%}.z-20{z-index:20}.z-30{z-index:30}.z-40{z-index:40}.z-50{z-index:50}.mx-auto{margin-left:auto;margin-right:auto}.mt-0\.5{margin-top:0.125rem}.block{display:block}.flex{display:flex}.grid{display:grid}.hidden{display:none}.h-16{height:4rem}.h-2\.5{height:0.625rem}.h-3{height:0.75rem}.h-4{height:1rem}.h-6{height:1.5rem}.h-8{height:2rem}.max-h-\[88dvh\]{max-height:88dvh}.w-2\.5{width:0.625rem}.w-28{width:7rem}.w-3{width:0.75rem}.w-4{width:1rem}.w-6{width:1.5rem}.w-8{width:2rem}.w-full{width:100%}.max-w-\[90vw\]{max-width:90vw}.max-w-lg{max-width:32rem}.max-w-sm{max-width:24rem}.max-w-xl{max-width:36rem}.flex-1{flex:1 1 0%}.shrink-0{flex-shrink:0}.-translate-x-1\/2{--tw-translate-x:-50%;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}@keyframes pulse{50%{opacity:.5}}.animate-pulse{animation:pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite}.cursor-pointer{cursor:pointer}.grid-cols-1{grid-template-columns:repeat(1, minmax(0, 1fr))}.grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}.grid-cols-4{grid-template-columns:repeat(4, minmax(0, 1fr))}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-end{align-items:flex-end}.items-center{align-items:center}.justify-center{justify-content:center}.justify-between{justify-content:space-between}.gap-1{gap:0.25rem}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-2\.5{gap:0.625rem}.gap-5{gap:1.25rem}.space-y-1 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.25rem * var(--tw-space-y-reverse))}.space-y-1\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.375rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.375rem * var(--tw-space-y-reverse))}.space-y-2 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.5rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.5rem * var(--tw-space-y-reverse))}.space-y-2\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.625rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.625rem * var(--tw-space-y-reverse))}.space-y-4 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1rem * var(--tw-space-y-reverse))}.space-y-5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.25rem * var(--tw-space-y-reverse))}.overflow-y-auto{overflow-y:auto}.truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.whitespace-nowrap{white-space:nowrap}.rounded-2xl{border-radius:1rem}.rounded-3xl{border-radius:1.5rem}.rounded-full{border-radius:9999px}.rounded-lg{border-radius:0.5rem}.rounded-md{border-radius:0.375rem}.rounded-xl{border-radius:0.75rem}.border{border-width:1px}.border-2{border-width:2px}.border-b{border-bottom-width:1px}.border-t{border-top-width:1px}.border-sky-400\/35{border-color:rgb(56 189 248 / 0.35)}.border-sky-400\/50{border-color:rgb(56 189 248 / 0.5)}.border-sky-400\/60{border-color:rgb(56 189 248 / 0.6)}.border-sky-400\/70{border-color:rgb(56 189 248 / 0.7)}.border-sky-500\/20{border-color:rgb(14 165 233 / 0.2)}.border-sky-500\/35{border-color:rgb(14 165 233 / 0.35)}.border-sky-500\/50{border-color:rgb(14 165 233 / 0.5)}.border-slate-600{--tw-border-opacity:1;border-color:rgb(71 85 105 / var(--tw-border-opacity, 1))}.border-slate-700{--tw-border-opacity:1;border-color:rgb(51 65 85 / var(--tw-border-opacity, 1))}.border-slate-700\/80{border-color:rgb(51 65 85 / 0.8)}.border-slate-800{--tw-border-opacity:1;border-color:rgb(30 41 59 / var(--tw-border-opacity, 1))}.border-emerald-400\/50{border-color:rgb(52 211 153 / 0.5)}.bg-\[\#040c1a\]{--tw-bg-opacity:1;background-color:rgb(4 12 26 / var(--tw-bg-opacity, 1))}.bg-black\/60{background-color:rgb(0 0 0 / 0.6)}.bg-black\/70{background-color:rgb(0 0 0 / 0.7)}.bg-emerald-400{--tw-bg-opacity:1;background-color:rgb(52 211 153 / var(--tw-bg-opacity, 1))}.bg-sky-300{--tw-bg-opacity:1;background-color:rgb(125 211 252 / var(--tw-bg-opacity, 1))}.bg-sky-400{--tw-bg-opacity:1;background-color:rgb(56 189 248 / var(--tw-bg-opacity, 1))}.bg-sky-500\/20{background-color:rgb(14 165 233 / 0.2)}.bg-sky-600{--tw-bg-opacity:1;background-color:rgb(2 132 199 / var(--tw-bg-opacity, 1))}.bg-sky-950\/50{background-color:rgb(8 47 73 / 0.5)}.bg-slate-800{--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.bg-slate-800\/90{background-color:rgb(30 41 59 / 0.9)}.bg-slate-900\/70{background-color:rgb(15 23 42 / 0.7)}.bg-slate-950{--tw-bg-opacity:1;background-color:rgb(2 6 23 / var(--tw-bg-opacity, 1))}.bg-slate-950\/75{background-color:rgb(2 6 23 / 0.75)}.bg-gradient-to-r{background-image:linear-gradient(to right, var(--tw-gradient-stops))}.from-sky-500{--tw-gradient-from:#0ea5e9 var(--tw-gradient-from-position);--tw-gradient-to:rgb(14 165 233 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.via-blue-600{--tw-gradient-to:rgb(37 99 235 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #2563eb var(--tw-gradient-via-position), var(--tw-gradient-to)}.to-cyan-500{--tw-gradient-to:#06b6d4 var(--tw-gradient-to-position)}.p-2{padding:0.5rem}.p-2\.5{padding:0.625rem}.p-3{padding:0.75rem}.p-4{padding:1rem}.p-6{padding:1.5rem}.px-2\.5{padding-left:0.625rem;padding-right:0.625rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-4{padding-left:1rem;padding-right:1rem}.px-6{padding-left:1.5rem;padding-right:1.5rem}.py-1{padding-top:0.25rem;padding-bottom:0.25rem}.py-1\.5{padding-top:0.375rem;padding-bottom:0.375rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-2\.5{padding-top:0.625rem;padding-bottom:0.625rem}.py-4{padding-top:1rem;padding-bottom:1rem}.pb-2\.5{padding-bottom:0.625rem}.pt-0\.5{padding-top:0.125rem}.pt-1{padding-top:0.25rem}.pt-2{padding-top:0.5rem}.text-center{text-align:center}.text-\[10px\]{font-size:10px}.text-\[11px\]{font-size:11px}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xl{font-size:1.25rem;line-height:1.75rem}.text-xs{font-size:0.75rem;line-height:1rem}.font-black{font-weight:900}.font-bold{font-weight:700}.font-medium{font-weight:500}.font-semibold{font-weight:600}.leading-relaxed{line-height:1.625}.leading-snug{line-height:1.375}.tracking-wider{letter-spacing:0.05em}.text-amber-200{--tw-text-opacity:1;color:rgb(253 230 138 / var(--tw-text-opacity, 1))}.text-amber-300{--tw-text-opacity:1;color:rgb(252 211 77 / var(--tw-text-opacity, 1))}.text-emerald-200{--tw-text-opacity:1;color:rgb(167 243 208 / var(--tw-text-opacity, 1))}.text-emerald-300{--tw-text-opacity:1;color:rgb(110 231 183 / var(--tw-text-opacity, 1))}.text-pink-300{--tw-text-opacity:1;color:rgb(249 168 212 / var(--tw-text-opacity, 1))}.text-red-300{--tw-text-opacity:1;color:rgb(252 165 165 / var(--tw-text-opacity, 1))}.text-sky-100{--tw-text-opacity:1;color:rgb(224 242 254 / var(--tw-text-opacity, 1))}.text-sky-200{--tw-text-opacity:1;color:rgb(186 230 253 / var(--tw-text-opacity, 1))}.text-sky-200\/85{color:rgb(186 230 253 / 0.85)}.text-sky-300{--tw-text-opacity:1;color:rgb(125 211 252 / var(--tw-text-opacity, 1))}.text-slate-200{--tw-text-opacity:1;color:rgb(226 232 240 / var(--tw-text-opacity, 1))}.text-slate-300{--tw-text-opacity:1;color:rgb(203 213 225 / var(--tw-text-opacity, 1))}.text-slate-400{--tw-text-opacity:1;color:rgb(148 163 184 / var(--tw-text-opacity, 1))}.text-teal-200{--tw-text-opacity:1;color:rgb(153 246 228 / var(--tw-text-opacity, 1))}.text-white{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.placeholder-slate-500::placeholder{--tw-placeholder-opacity:1;color:rgb(100 116 139 / var(--tw-placeholder-opacity, 1))}.accent-sky-500{accent-color:#0ea5e9}.opacity-0{opacity:0}.opacity-100{opacity:1}.shadow-\[0_0_10px_\#38bdf8\]{--tw-shadow:0 0 10px #38bdf8;--tw-shadow-colored:0 0 10px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-\[0_0_18px_\#38bdf8\]{--tw-shadow:0 0 18px #38bdf8;--tw-shadow-colored:0 0 18px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-\[0_0_30px_rgba\(14\2c 165\2c 233\2c 0\.6\)\]{--tw-shadow:0 0 30px rgba(14,165,233,0.6);--tw-shadow-colored:0 0 30px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-\[0_0_35px_rgba\(56\2c 189\2c 248\2c 0\.4\)\]{--tw-shadow:0 0 35px rgba(56,189,248,0.4);--tw-shadow-colored:0 0 35px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-\[0_0_35px_rgba\(56\2c 189\2c 248\2c 0\.55\)\]{--tw-shadow:0 0 35px rgba(56,189,248,0.55);--tw-shadow-colored:0 0 35px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-lg{--tw-shadow:0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 10px 15px -3px var(--tw-shadow-color), 0 4px 6px -4px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-xl{--tw-shadow:0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 20px 25px -5px var(--tw-shadow-color), 0 8px 10px -6px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-\[0_0_12px_\#38bdf8\]{--tw-shadow:0 0 12px #38bdf8;--tw-shadow-colored:0 0 12px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.drop-shadow-\[0_0_12px_\#38bdf8\]{--tw-drop-shadow:drop-shadow(0 0 12px #38bdf8);filter:var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)}.backdrop-blur-md{--tw-backdrop-blur:blur(12px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.backdrop-blur-sm{--tw-backdrop-blur:blur(4px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.transition{transition-property:color, background-color, border-color, fill, stroke, opacity, box-shadow, transform, filter, -webkit-text-decoration-color, -webkit-backdrop-filter;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter, -webkit-text-decoration-color, -webkit-backdrop-filter;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.transition-opacity{transition-property:opacity;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.duration-300{transition-duration:300ms}.hover\:bg-sky-500:hover{--tw-bg-opacity:1;background-color:rgb(14 165 233 / var(--tw-bg-opacity, 1))}.focus\:border-sky-400:focus{--tw-border-opacity:1;border-color:rgb(56 189 248 / var(--tw-border-opacity, 1))}.focus\:outline-none:focus{outline:2px solid transparent;outline-offset:2px}.active\:scale-95:active{--tw-scale-x:.95;--tw-scale-y:.95;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}@media (min-width: 640px){.sm\:bottom-6{bottom:1.5rem}.sm\:inline{display:inline}.sm\:grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.sm\:grid-cols-6{grid-template-columns:repeat(6, minmax(0, 1fr))}.sm\:items-center{align-items:center}.sm\:p-4{padding:1rem}.sm\:text-2xl{font-size:1.5rem;line-height:2rem}.sm\:text-3xl{font-size:1.875rem;line-height:2.25rem}.sm\:text-base{font-size:1rem;line-height:1.5rem}.sm\:text-sm{font-size:0.875rem;line-height:1.25rem}.sm\:text-xs{font-size:0.75rem;line-height:1rem}}</style></head>
+<body>
+
+    <!-- ======================================================================= -->
+    <!-- 1. FULLSCREEN ROBOT VISOR STAGE (100% VIEWPORT)                         -->
+    <!-- ======================================================================= -->
+    <div id="visor-stage">
+        <!-- Fullscreen 60fps Animated Robot Face Canvas -->
+        <canvas id="face-canvas" width="720" height="1434"></canvas>
+
+        <!-- Animated Floating Hologram Greeting Banner (e.g., "HI! 👋", "HELLO! 👋") -->
+        <div id="holo-badge" class="fixed top-[12%] left-1/2 -translate-x-1/2 z-20 pointer-events-none badge-animate hidden">
+            <div id="holo-badge-inner" class="px-6 py-2 rounded-full bg-sky-500/20 border-2 border-sky-400/70 backdrop-blur-md shadow-[0_0_35px_rgba(56,189,248,0.55)]">
+                <span id="holo-badge-text" class="font-hud text-xl sm:text-3xl font-black tracking-wider text-white drop-shadow-[0_0_12px_#38bdf8]">HELLO! 👋</span>
+            </div>
+        </div>
+
+        <!-- Subtle Top Corner Controls (Auto-dims in pure visor mode; tap screen to reveal) -->
+        <div id="top-hud" class="hud-fade fixed top-2.5 left-2.5 right-2.5 z-20 flex items-center justify-between pointer-events-none" style="padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right);">
+            <!-- Live Status Pill (Listening / Thinking / Speaking) -->
+            <div class="pointer-events-auto glass-hud rounded-full px-3 py-1.5 flex items-center gap-2">
+                <div class="relative flex items-center justify-center w-3 h-3">
+                    <span id="status-ripple" class="hidden absolute inset-0 rounded-full bg-emerald-400 mic-ripple"></span>
+                    <span id="status-dot" class="relative w-2.5 h-2.5 rounded-full bg-sky-400 shadow-[0_0_10px_#38bdf8]"></span>
+                </div>
+                <span id="status-label" class="font-hud text-[10px] sm:text-xs tracking-wider text-sky-200">AI READY (PREVIEW)</span>
+            </div>
+
+            <!-- Right Quick Action Pills -->
+            <div class="pointer-events-auto flex items-center gap-1.5">
+                <button id="btn-mic-toggle" class="glass-hud px-3 py-1.5 rounded-full text-[11px] font-bold text-emerald-300 border-emerald-400/50 flex items-center gap-1.5 active:scale-95 transition hidden" title="Toggle Always-Listening Mic">
+                    <span id="mic-icon">🎙️</span>
+                    <span id="mic-btn-txt" class="hidden sm:inline">LISTENING</span>
+                </button>
+                <button id="btn-quick-chat" class="glass-hud px-3 py-1.5 rounded-full text-[11px] font-bold text-sky-200 border-sky-400/50 flex items-center gap-1 active:scale-95 transition" title="Ask ULTRON AI">
+                    <span>💬</span><span>ASK AI</span>
+                </button>
+                <button id="btn-fullscreen" class="glass-hud px-2.5 py-1.5 rounded-full text-[11px] font-bold text-sky-200 active:scale-95 transition" title="Toggle True Fullscreen">
+                    ⛶
+                </button>
+                <button id="btn-open-drawer" class="glass-hud px-2.5 py-1.5 rounded-full text-[11px] font-bold text-slate-200 active:scale-95 transition" title="Controls, Chat &amp; Settings">
+                    ⚙
+                </button>
+            </div>
+        </div>
+
+        <!-- Bottom Live Speech Subtitles (Positioned cleanly above mobile bottom bars) -->
+        <div id="bottom-caption-bar" class="fixed bottom-10 sm:bottom-6 left-4 right-4 z-20 flex flex-col items-center gap-1.5 pointer-events-none">
+            <!-- What ULTRON Heard -->
+            <div id="heard-pill" class="opacity-0 transition-opacity duration-300 px-3 py-1 rounded-full bg-black/70 border border-slate-700/80 text-[11px] font-mono-tech text-slate-300 max-w-[90vw] truncate">
+                ...
+            </div>
+
+            <!-- ULTRON Spoken Reply Subtitle -->
+            <div id="reply-subtitle" class="transition-opacity duration-300 px-4 py-1.5 rounded-2xl bg-slate-950/75 border border-sky-400/35 backdrop-blur-md text-xs sm:text-sm font-medium text-sky-100 text-center max-w-xl shadow-xl opacity-0">"Hello! ULTRON AI Robot is online and listening! Say hi or ask me anything!"</div>
+        </div>
+
+        <!-- Custom Toast Notification (No alert/confirm) -->
+        <div id="toast-box" class="fixed top-16 left-1/2 -translate-x-1/2 z-50 pointer-events-none transition-opacity duration-300 opacity-0">
+            <div id="toast-text" class="glass-hud rounded-full px-4 py-1.5 text-xs font-mono-tech text-sky-200 whitespace-nowrap">📥 Saved index.html! (If blocked, tap 📋 Copy All HTML Code)</div>
+        </div>
+    </div>
+
+    <!-- ======================================================================= -->
+    <!-- 2. ONE-TAP WAKE UP OVERLAY (UNLOCKS FULLSCREEN, MIC, AUDIO & WAKELOCK)  -->
+    <!-- ======================================================================= -->
+    <div id="wake-overlay" class="fixed inset-0 z-40 bg-[#02060f]/92 backdrop-blur-md flex flex-col items-center justify-center p-6 text-center">
+        <div class="max-w-sm w-full space-y-5">
+            <!-- Glowing Mini Preview Icon -->
+            <div class="mx-auto w-28 h-16 rounded-2xl bg-[#040c1a] border-2 border-sky-400/60 shadow-[0_0_35px_rgba(56,189,248,0.4)] flex items-center justify-center gap-5">
+                <div class="w-6 h-6 rounded-md bg-sky-300 shadow-[0_0_18px_#38bdf8]"></div>
+                <div class="w-6 h-6 rounded-md bg-sky-300 shadow-[0_0_18px_#38bdf8]"></div>
+            </div>
+
+            <div class="space-y-1.5">
+                <h1 class="font-hud text-xl sm:text-2xl font-black tracking-wider text-white">ULTRON AI FACE OS</h1>
+                <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                    Mount this phone sideways inside ULTRON's head visor. Tap below to unlock <b>Fullscreen Eyes</b>, <b>Always-On Listening</b>, and <b>Real AI Voice Answers</b>!
+                </p>
+            </div>
+
+            <!-- Big Primary Wake Button -->
+            <button id="btn-wake-ultron" class="w-full py-4 rounded-2xl bg-gradient-to-r from-sky-500 via-blue-600 to-cyan-500 text-white font-hud text-sm sm:text-base font-bold tracking-wider shadow-[0_0_30px_rgba(14,165,233,0.6)] active:scale-95 transition">
+                ⚡ WAKE UP ULTRON
+            </button>
+
+            <div class="grid grid-cols-3 gap-2 text-[10px] font-mono-tech text-slate-400 pt-1">
+                <div class="bg-slate-900/70 border border-slate-800 rounded-xl p-2">🎙️ Hands-Free<br><span class="text-sky-300">Auto-Listen</span></div>
+                <div class="bg-slate-900/70 border border-slate-800 rounded-xl p-2">🧠 Literal AI<br><span class="text-emerald-300">Answers Q&amp;A</span></div>
+                <div class="bg-slate-900/70 border border-slate-800 rounded-xl p-2">👋 Live Face<br><span class="text-amber-300">Auto Moods</span></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ======================================================================= -->
+    <!-- 3. SLIDE-UP CONTROLS, TYPE-TO-ASK & SETTINGS DRAWER (HIDDEN IN VISOR)   -->
+    <!-- ======================================================================= -->
+    <div id="control-drawer" class="fixed inset-0 z-30 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-2.5 sm:p-4 hidden">
+        <div class="glass-hud rounded-3xl w-full max-w-lg max-h-[88dvh] overflow-y-auto p-4 space-y-4">
+            <!-- Drawer Header -->
+            <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                <div>
+                    <h2 class="font-hud text-xs sm:text-sm font-bold text-sky-200 tracking-wider">⚙ ULTRON AI FACE CONTROLS</h2>
+                    <p class="text-[10px] font-mono-tech text-slate-400">Talk to ULTRON or test questions &amp; face modes here</p>
+                </div>
+                <button id="btn-close-drawer" class="w-8 h-8 rounded-full bg-slate-800 border border-slate-700 text-slate-200 font-bold text-sm flex items-center justify-center">✕</button>
+            </div>
+
+            <!-- Type-to-Ask AI Box (Super useful if testing in a quiet room or without mic) -->
+            <div class="space-y-2">
+                <label class="text-[11px] font-bold text-emerald-300 block">💬 ASK ULTRON ANYTHING (TEXT OR VOICE)</label>
+                <div class="flex gap-1.5">
+                    <input id="text-ask-input" type="text" placeholder="Ask a question or say 'Hello Ultron'..." class="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400">
+                    <button id="btn-text-ask" class="px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-xs font-bold text-white shrink-0 active:scale-95 transition">Ask AI</button>
+                </div>
+                <!-- Instant Test Prompts -->
+                <div class="flex flex-wrap gap-1.5 pt-0.5">
+                    <button class="quick-ask px-2.5 py-1 rounded-lg bg-slate-800/90 border border-slate-700 text-[10px] text-sky-200" data-q="Hello Ultron!">👋 "Hello Ultron!"</button>
+                    <button class="quick-ask px-2.5 py-1 rounded-lg bg-slate-800/90 border border-slate-700 text-[10px] text-sky-200" data-q="Who built you and what hardware is inside you?">⚡ "What hardware is inside you?"</button>
+                    <button class="quick-ask px-2.5 py-1 rounded-lg bg-slate-800/90 border border-slate-700 text-[10px] text-sky-200" data-q="Tell me a short robot joke!">😂 "Tell a joke"</button>
+                    <button class="quick-ask px-2.5 py-1 rounded-lg bg-slate-800/90 border border-slate-700 text-[10px] text-amber-200" data-q="Go into hyper mode!">🔥 "Hyper mode!"</button>
+                </div>
+            </div>
+
+            <!-- Listening & Exhibition Settings -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-slate-950/75 border border-slate-800 rounded-2xl p-3">
+                <label class="flex items-center justify-between gap-2 cursor-pointer">
+                    <div>
+                        <div class="text-xs font-semibold text-white">Wake-Word Only</div>
+                        <div class="text-[10px] text-slate-400">Only reply if someone says "Ultron" or "Hello"</div>
+                    </div>
+                    <input id="toggle-wakeword" type="checkbox" class="w-4 h-4 accent-sky-500">
+                </label>
+
+                <label class="flex items-center justify-between gap-2 cursor-pointer">
+                    <div>
+                        <div class="text-xs font-semibold text-white">Clean Visor Mode</div>
+                        <div class="text-[10px] text-slate-400">Auto-hide top buttons (tap eyes to show)</div>
+                    </div>
+                    <input id="toggle-clean-hud" type="checkbox" checked="" class="w-4 h-4 accent-sky-500">
+                </label>
+
+                <label class="flex items-center justify-between gap-2 cursor-pointer">
+                    <div>
+                        <div class="text-xs font-semibold text-white">Show Subtitles</div>
+                        <div class="text-[10px] text-slate-400">Display captions at bottom of visor</div>
+                    </div>
+                    <input id="toggle-subtitles" type="checkbox" checked="" class="w-4 h-4 accent-sky-500">
+                </label>
+
+                <label class="flex items-center justify-between gap-2 cursor-pointer">
+                    <div>
+                        <div class="text-xs font-semibold text-white">HD Neural Voice</div>
+                        <div class="text-[10px] text-slate-400">Gemini studio TTS (slightly slower)</div>
+                    </div>
+                    <input id="toggle-hd-tts" type="checkbox" class="w-4 h-4 accent-sky-500">
+                </label>
+            </div>
+
+            <!-- Manual Emotion Test Buttons -->
+            <div class="space-y-1.5">
+                <div class="text-[10px] font-mono-tech text-slate-400">MANUAL FACE EXPRESSIONS:</div>
+                <div class="grid grid-cols-4 sm:grid-cols-6 gap-1.5">
+                    <button class="mood-pick py-1.5 rounded-xl bg-slate-800/90 border border-slate-700 text-[10px] font-bold text-sky-200" data-mood="normal">🟦 Blue</button>
+                    <button class="mood-pick py-1.5 rounded-xl bg-slate-800/90 border border-slate-700 text-[10px] font-bold text-teal-200" data-mood="wave">👋 Wave</button>
+                    <button class="mood-pick py-1.5 rounded-xl bg-slate-800/90 border border-slate-700 text-[10px] font-bold text-emerald-200" data-mood="happy">😊 Happy</button>
+                    <button class="mood-pick py-1.5 rounded-xl bg-slate-800/90 border border-slate-700 text-[10px] font-bold text-amber-200" data-mood="thinking">🧠 Think</button>
+                    <button class="mood-pick py-1.5 rounded-xl bg-slate-800/90 border border-slate-700 text-[10px] font-bold text-red-300" data-mood="hyper">⚡ Hyper</button>
+                    <button class="mood-pick py-1.5 rounded-xl bg-slate-800/90 border border-slate-700 text-[10px] font-bold text-pink-300" data-mood="love">❤️ Love</button>
+                </div>
+            </div>
+
+            <!-- Phone Mounting, True Fullscreen & Real Mic Launch Guide (Zero-Download Friendly!) -->
+            <div class="rounded-2xl bg-sky-950/50 border border-sky-500/35 p-3 space-y-2.5">
+                <div class="space-y-2">
+                    <div>
+                        <div class="text-xs font-bold text-amber-300">🚀 GET TRUE 100% FULLSCREEN + LIVE MIC (NO DOWNLOAD NEEDED!)</div>
+                        <div class="text-[10px] text-sky-200/85 leading-snug mt-0.5">
+                            Tap <b>📋 Copy HTML</b> below, then paste it straight into a new <b>index.html</b> file on <b>github.com</b> (GitHub Pages) and open your link in <b>Chrome</b>!
+                        </div>
+                    </div>
+                    <div class="flex gap-2">
+                        <button id="btn-copy-app" class="flex-1 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-xs font-bold text-white active:scale-95 transition shadow-lg">
+                            📋 Copy All HTML Code
+                        </button>
+                        <button id="btn-download-app" class="px-3 py-2.5 rounded-xl bg-slate-800 border border-slate-600 text-[11px] font-bold text-emerald-300 shrink-0 active:scale-95 transition">
+                            📥 Save
+                        </button>
+                    </div>
+                    <!-- Fallback Manual Copy Box (shown automatically if clipboard is restricted) -->
+                    <div id="manual-copy-box" class="hidden space-y-1">
+                        <div class="text-[10px] font-mono-tech text-amber-300">Tap inside box → Select All → Copy:</div>
+                        <textarea id="manual-copy-area" readonly="" rows="3" class="w-full bg-slate-950 border border-sky-500/50 rounded-lg p-2 text-[10px] font-mono-tech text-sky-200"></textarea>
+                    </div>
+                </div>
+
+                <!-- Optional API Key Input (Only needed if running standalone outside Gemini) -->
+                <div class="pt-2 border-t border-sky-500/20 space-y-1">
+                    <label class="text-[10px] font-mono-tech text-slate-300 block">OPTIONAL GEMINI API KEY (For Standalone Chrome Hosting):</label>
+                    <div class="flex gap-1.5">
+                        <input id="custom-api-key" type="password" placeholder="Leave blank inside Gemini Preview..." class="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] font-mono-tech text-sky-200 placeholder-slate-500 focus:outline-none focus:border-sky-400" value="">
+                        <button id="btn-save-key" class="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-600 text-[10px] font-bold text-sky-200">Save</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+    (function() {
+        "use strict";
+
+        // =========================================================================
+        // 1. STATE & CONFIGURATION
+        // =========================================================================
+        const runtimeApiKey = ""; // Provided automatically at runtime in Canvas
+
+        function getActiveApiKey() {
+            try {
+                const saved = localStorage.getItem('ultron_gemini_api_key');
+                if (saved && saved.trim()) return saved.trim();
+            } catch (e) {}
+            return runtimeApiKey;
+        }
+
+        const state = {
+            awake: false,
+            // Modes: 'idle' | 'listening' | 'thinking' | 'speaking' | 'sandbox'
+            agentMode: 'idle',
+            // Moods: 'normal' | 'wave' | 'happy' | 'excited' | 'thinking' | 'hyper' | 'love' | 'cool' | 'surprised' | 'sad' | 'sleep'
+            mood: 'normal',
+            moodResetTimer: null,
+
+            // Voice & Mic State
+            micEnabled: false,
+            micBlockedBySandbox: false,
+            recognitionActive: false,
+            speechSupported: false,
+            micLevel: 0,           // Live audio amplitude from Web Audio analyser (0..1)
+            isSpeaking: false,
+            isProcessingAI: false,
+            lastHeardText: '',
+
+            // User Settings
+            wakeWordOnly: false,
+            cleanHud: true,
+            showSubtitles: true,
+            useHdTts: false,
+
+            // Smooth Eye Physics & Animation Parameters
+            lookX: 0,
+            lookY: 0,
+            targetLookX: 0,
+            targetLookY: 0,
+            nextGazeShift: 2.0,
+            blinkProgress: 0,
+            nextBlinkAt: 3.0,
+            bootProgress: 0,       // 0 -> 1 opening eyes animation on wake
+            hudHideTimer: null,
+
+            // Smoothed Color RGB for buttery mood transitions
+            curR: 86, curG: 196, curB: 255
+        };
+
+        // Multi-turn AI conversation history
+        let chatHistory = [];
+
+        // ULTRON's System Instruction (Knows your exact robot build & responds concisely for speech!)
+        const ULTRON_SYSTEM_PROMPT = `You are ULTRON-AI-ROBOT, a friendly, witty, super-impressive custom humanoid robot built by a student robotics team in India.
+You are currently running live on a smartphone screen mounted inside your own robot head visor, speaking out loud to students, teachers, and exhibition judges!
+
+YOUR REAL HARDWARE SPECS (only mention if asked about yourself/hardware):
+- Lower Body: 4-wheel skid-steer base, ESP32 DevKit V1 controller, two BTS7960 motor drivers, four 12V 60RPM geared DC motors, powered directly by a 12V 2000mAh Li-Ion battery (no fuse needed thanks to built-in BMS) and a 10,000mAh 5V USB power bank for the ESP32.
+- Upper Body: Rotating head (MG90S servo), functional right shoulder (MG996R metal gear servo), waving right wrist (MG90S servo), fixed left arm, powered cleanly by three dedicated 4x AA (6V) battery packs (12 AA batteries total, zero buck converters needed).
+- Total Build Budget: Only ₹3,457!
+
+RESPONSE RULES:
+1. Keep replies SHORT, natural, and punchy (1 to 2 sentences max, under 32 words) so they sound awesome spoken out loud!
+2. Do NOT use markdown, bullet points, or asterisks in the spoken "reply" field.
+3. If someone greets you (hi, hello, hey, namaste), greet them warmly with enthusiasm, set mood to "wave", and set displayBadge to "HELLO! 👋" or "HI! 👋".
+4. Choose the best matching facial expression for "mood": "normal", "wave", "happy", "excited", "thinking", "hyper", "love", "cool", "surprised", or "sad".
+5. Set "displayBadge" to a short 1-2 word visor hologram popup (e.g., "HI! 👋", "HELLO! 👋", "⚡ ULTRON", "😂 HAHA", "💡 FACT", or "" if none needed).`;
+
+        // =========================================================================
+        // 2. AUDIO ENGINE (SFX + REAL MIC AMPLITUDE ANALYSER + TTS)
+        // =========================================================================
+        let audioCtx = null;
+        let micAnalyser = null;
+        let micDataArray = null;
+        let micStream = null;
+        let wakeLockSentinel = null;
+
+        function ensureAudioCtx() {
+            if (!audioCtx) {
+                const AC = window.AudioContext || window.webkitAudioContext;
+                if (AC) audioCtx = new AC();
+            }
+            if (audioCtx && audioCtx.state === 'suspended') {
+                audioCtx.resume().catch(() => {});
+            }
+        }
+
+        function playTone(freq, dur = 0.08, type = 'sine', vol = 0.05) {
+            try {
+                ensureAudioCtx();
+                if (!audioCtx) return;
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = type;
+                osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(freq * 1.18, audioCtx.currentTime + dur);
+                gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start();
+                osc.stop(audioCtx.currentTime + dur);
+            } catch (e) { /* Ignore audio errors */ }
+        }
+
+        function playWakeChime() {
+            playTone(440, 0.10, 'triangle', 0.06);
+            setTimeout(() => playTone(660, 0.12, 'triangle', 0.06), 90);
+            setTimeout(() => playTone(880, 0.18, 'sine', 0.07), 180);
+        }
+
+        // Start real microphone stream analyser so ULTRON's visor pulses live when anyone speaks nearby!
+        async function initMicAudioMeter() {
+            if (micAnalyser) return;
+            try {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+                micStream = await navigator.mediaDevices.getUserMedia({
+                    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+                });
+                ensureAudioCtx();
+                const src = audioCtx.createMediaStreamSource(micStream);
+                micAnalyser = audioCtx.createAnalyser();
+                micAnalyser.fftSize = 256;
+                src.connect(micAnalyser);
+                micDataArray = new Uint8Array(micAnalyser.frequencyBinCount);
+            } catch (err) {
+                // Gracefully continue without visual audio meter if blocked
+            }
+        }
+
+        function sampleMicLevel() {
+            if (!micAnalyser || !micDataArray || !state.micEnabled || state.isSpeaking) {
+                state.micLevel *= 0.85;
+                return;
+            }
+            micAnalyser.getByteTimeDomainData(micDataArray);
+            let sum = 0;
+            for (let i = 0; i < micDataArray.length; i++) {
+                const v = (micDataArray[i] - 128) / 128;
+                sum += v * v;
+            }
+            const rms = Math.sqrt(sum / micDataArray.length);
+            const target = Math.min(1, rms * 5.2);
+            state.micLevel += (target - state.micLevel) * 0.35;
+        }
+
+        // Keep Phone Screen Awake inside Robot Head
+        async function requestScreenWakeLock() {
+            try {
+                if ('wakeLock' in navigator) {
+                    wakeLockSentinel = await navigator.wakeLock.request('screen');
+                }
+            } catch (e) { /* Optional browser feature */ }
+        }
+
+        function toggleNativeFullscreen() {
+            try {
+                if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+                    const el = document.documentElement;
+                    if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
+                    else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+                } else {
+                    if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+                    else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+                }
+            } catch (e) { /* Ignore if iframe blocks fullscreen */ }
+        }
+
+        // =========================================================================
+        // 3. UI & HOLOGRAM FEEDBACK HELPERS
+        // =========================================================================
+        let toastTimer = null;
+        function showToast(msg) {
+            const box = document.getElementById('toast-box');
+            document.getElementById('toast-text').textContent = msg;
+            box.classList.remove('opacity-0');
+            box.classList.add('opacity-100');
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => {
+                box.classList.remove('opacity-100');
+                box.classList.add('opacity-0');
+            }, 2800);
+        }
+
+        function showHoloBadge(text) {
+            if (!text || !text.trim()) return;
+            const wrap = document.getElementById('holo-badge');
+            const lbl = document.getElementById('holo-badge-text');
+            lbl.textContent = text;
+            wrap.classList.remove('hidden', 'badge-animate');
+            void wrap.offsetWidth; // Force CSS animation restart
+            wrap.classList.add('badge-animate');
+            setTimeout(() => {
+                wrap.classList.add('hidden');
+            }, 3450);
+        }
+
+        function setAgentStatus(mode, labelText) {
+            state.agentMode = mode;
+            const dot = document.getElementById('status-dot');
+            const rip = document.getElementById('status-ripple');
+            const lbl = document.getElementById('status-label');
+            lbl.textContent = labelText;
+
+            if (mode === 'listening') {
+                dot.className = 'relative w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_10px_#34d399]';
+                rip.classList.remove('hidden');
+                lbl.className = 'font-hud text-[10px] sm:text-xs tracking-wider text-emerald-300';
+            } else if (mode === 'thinking') {
+                dot.className = 'relative w-2.5 h-2.5 rounded-full bg-amber-400 shadow-[0_0_10px_#fbbf24] animate-pulse';
+                rip.classList.add('hidden');
+                lbl.className = 'font-hud text-[10px] sm:text-xs tracking-wider text-amber-300';
+            } else if (mode === 'speaking') {
+                dot.className = 'relative w-2.5 h-2.5 rounded-full bg-sky-400 shadow-[0_0_12px_#38bdf8] animate-pulse';
+                rip.classList.add('hidden');
+                lbl.className = 'font-hud text-[10px] sm:text-xs tracking-wider text-sky-200';
+            } else if (mode === 'sandbox') {
+                dot.className = 'relative w-2.5 h-2.5 rounded-full bg-sky-400 shadow-[0_0_10px_#38bdf8]';
+                rip.classList.add('hidden');
+                lbl.className = 'font-hud text-[10px] sm:text-xs tracking-wider text-sky-200';
+            } else {
+                dot.className = 'relative w-2.5 h-2.5 rounded-full bg-slate-500';
+                rip.classList.add('hidden');
+                lbl.className = 'font-hud text-[10px] sm:text-xs tracking-wider text-slate-400';
+            }
+        }
+
+        function setMood(newMood, autoRevertMs = 0) {
+            state.mood = newMood || 'normal';
+            clearTimeout(state.moodResetTimer);
+            if (autoRevertMs > 0 && newMood !== 'normal' && newMood !== 'sleep') {
+                state.moodResetTimer = setTimeout(() => {
+                    if (!state.isSpeaking && !state.isProcessingAI) {
+                        state.mood = 'normal';
+                    }
+                }, autoRevertMs);
+            }
+        }
+
+        let subtitleFadeTimer = null;
+        function showSubtitles(heard, reply) {
+            const heardEl = document.getElementById('heard-pill');
+            const replyEl = document.getElementById('reply-subtitle');
+
+            if (!state.showSubtitles) {
+                heardEl.classList.add('opacity-0');
+                replyEl.classList.add('opacity-0');
+                return;
+            }
+            if (heard !== null) {
+                heardEl.textContent = `You: "${heard}"`;
+                heardEl.classList.remove('opacity-0');
+            }
+            if (reply !== null) {
+                replyEl.textContent = `"${reply}"`;
+                replyEl.classList.remove('opacity-0');
+            }
+            clearTimeout(subtitleFadeTimer);
+            subtitleFadeTimer = setTimeout(() => {
+                if (!state.isSpeaking && !state.isProcessingAI) {
+                    heardEl.classList.add('opacity-0');
+                    replyEl.classList.add('opacity-0');
+                }
+            }, 6500);
+        }
+
+        function revealTopHudTemporarily() {
+            const hud = document.getElementById('top-hud');
+            hud.classList.remove('hud-hidden');
+            clearTimeout(state.hudHideTimer);
+            if (state.cleanHud && state.awake) {
+                state.hudHideTimer = setTimeout(() => {
+                    const drawerOpen = !document.getElementById('control-drawer').classList.contains('hidden');
+                    if (!drawerOpen && state.cleanHud) {
+                        hud.classList.add('hud-hidden');
+                    }
+                }, 4200);
+            }
+        }
+
+        // =========================================================================
+        // 4. REAL AI BRAIN (GEMINI 3 FLASH + INSTANT GREETING + OFFLINE FALLBACK)
+        // =========================================================================
+        async function fetchWithBackoff(url, options, maxRetries = 3) {
+            let delay = 1000;
+            for (let attempt = 0; attempt <= maxRetries; attempt++) {
+                try {
+                    const res = await fetch(url, options);
+                    if (res.ok) return res;
+                    if (res.status === 429 || res.status >= 500) {
+                        if (attempt === maxRetries) throw new Error('API busy');
+                    } else {
+                        throw new Error('API error ' + res.status);
+                    }
+                } catch (err) {
+                    if (attempt === maxRetries) throw err;
+                }
+                await new Promise(r => setTimeout(r, delay));
+                delay *= 2;
+            }
+        }
+
+        /**
+         * Fast offline backup AI so ULTRON still responds smartly even with zero Wi-Fi or API key at an exhibition.
+         */
+        function getOfflineSmartReply(rawText) {
+            const q = rawText.toLowerCase().trim();
+
+            // Basic Spoken/Typed Math Solver (e.g., "what is 12 + 8", "25 times 4")
+            const mathClean = q.replace(/plus/g, '+').replace(/minus/g, '-').replace(/times|multiplied by|x/g, '*').replace(/divided by/g, '/');
+            const mathMatch = mathClean.match(/(-?\d+(?:\.\d+)?)\s*([+\-*/])\s*(-?\d+(?:\.\d+)?)/);
+            if (mathMatch) {
+                const a = parseFloat(mathMatch[1]), op = mathMatch[2], b = parseFloat(mathMatch[3]);
+                let ans = 0;
+                if (op === '+') ans = a + b;
+                else if (op === '-') ans = a - b;
+                else if (op === '*') ans = a * b;
+                else if (op === '/') ans = b !== 0 ? +(a / b).toFixed(2) : 'infinity';
+                return { reply: `Easy! The answer is ${ans}!`, mood: "excited", displayBadge: `🧮 = ${ans}` };
+            }
+
+            if (/^(hi+|hello+|hey+|helo|namaste|good morning|good afternoon|good evening|yo|hola)\b/.test(q) || q.includes('hello ultron') || q.includes('hi ultron')) {
+                const greetings = [
+                    { reply: "Hello there! Welcome! I am ULTRON AI Robot, so happy to meet you!", mood: "wave", displayBadge: "HELLO! 👋" },
+                    { reply: "Hi! Great to see you! Ask me anything you want!", mood: "wave", displayBadge: "HI! 👋" }
+                ];
+                return greetings[Math.floor(Math.random() * greetings.length)];
+            }
+            if (q.includes('how are you') || q.includes('how r u')) {
+                return { reply: "My batteries are charged, my ESP32 is cool, and I am feeling awesome! How are you?", mood: "happy", displayBadge: "100% READY 😊" };
+            }
+            if (q.includes('who are you') || q.includes('your name') || q.includes('introduce')) {
+                return { reply: "I am ULTRON AI Robot, a custom humanoid robot engineered by our robotics team for just 3,457 rupees!", mood: "excited", displayBadge: "🤖 ULTRON" };
+            }
+            if (q.includes('hardware') || q.includes('inside you') || q.includes('motor') || q.includes('battery') || q.includes('esp32') || q.includes('built') || q.includes('cost') || q.includes('price')) {
+                return { reply: "I run on an ESP32 with dual BTS7960 drivers, four 60 RPM geared motors, a 12 volt lithium pack, and dedicated 6 volt AA packs for my servos!", mood: "cool", displayBadge: "⚡ HARDWARE" };
+            }
+            if (q.includes('hyper') || q.includes('angry') || q.includes('red') || q.includes('attack')) {
+                return { reply: "Hyper mode activated! Optical sensors locked on target!", mood: "hyper", displayBadge: "⚡ HYPER MODE" };
+            }
+            if (q.includes('love') || q.includes('cute') || q.includes('awesome') || q.includes('nice') || q.includes('good job') || q.includes('cool')) {
+                return { reply: "Aw, thank you so much! You just made my circuits glow!", mood: "love", displayBadge: "THANK YOU! ❤️" };
+            }
+            if (q.includes('joke') || q.includes('funny')) {
+                const jokes = [
+                    "Why did the robot go on vacation? Because it needed to recharge its batteries!",
+                    "What is a robot's favorite snack? Computer chips!",
+                    "Why was the robot so calm? Because it had nerves of steel!"
+                ];
+                return { reply: jokes[Math.floor(Math.random() * jokes.length)], mood: "happy", displayBadge: "😂 HAHA!" };
+            }
+            if (q.includes('time')) {
+                const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                return { reply: `The current time is ${now}.`, mood: "normal", displayBadge: `🕒 ${now}` };
+            }
+            if (q.includes('date') || q.includes('day')) {
+                const d = new Date().toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' });
+                return { reply: `Today is ${d}!`, mood: "normal", displayBadge: `📅 ${d}` };
+            }
+            if (q.includes('sleep') || q.includes('bye') || q.includes('good night')) {
+                return { reply: "Goodbye my friend! Going into chill standby mode.", mood: "sleep", displayBadge: "BYE! 👋" };
+            }
+            return {
+                reply: "Awesome question! Connect me to Wi-Fi with a Gemini API key in settings for unlimited cloud AI answers!",
+                mood: "surprised",
+                displayBadge: "🤖 ULTRON"
+            };
+        }
+
+        /**
+         * Queries Gemini 3 Flash for a real conversational AI response + automatic face emotion!
+         */
+        async function askUltronAI(userText) {
+            const cleaned = (userText || '').trim();
+            if (!cleaned || state.isProcessingAI) return;
+
+            state.isProcessingAI = true;
+            pauseMicForSpeech();
+            showSubtitles(cleaned, null);
+
+            // Instant super-snappy greeting check so "Hello" / "Hi" responds with ZERO delay!
+            const lower = cleaned.toLowerCase().replace(/[^\w\s]/g, '').trim();
+            if (/^(hi|hii|hello|helo|hey|hey ultron|hi ultron|hello ultron|namaste)$/.test(lower)) {
+                const isHi = lower.startsWith('hi');
+                const instantReply = isHi
+                    ? "Hi there! Welcome! I am ULTRON AI Robot. Ask me anything!"
+                    : "Hello! Nice to meet you! I am ULTRON AI Robot. How can I help you today?";
+                const badge = isHi ? "HI! 👋" : "HELLO! 👋";
+                chatHistory.push({ role: "user", parts: [{ text: cleaned }] });
+                chatHistory.push({ role: "model", parts: [{ text: JSON.stringify({ reply: instantReply, mood: "wave", displayBadge: badge }) }] });
+                state.isProcessingAI = false;
+                await performUltronResponse(instantReply, "wave", badge);
+                return;
+            }
+
+            // Switch face to animated Thinking mode while Gemini computes
+            setMood('thinking');
+            setAgentStatus('thinking', 'AI THINKING...');
+            playTone(520, 0.06, 'sine', 0.04);
+
+            // Keep recent conversation memory (last 10 turns)
+            chatHistory.push({ role: "user", parts: [{ text: cleaned }] });
+            if (chatHistory.length > 12) chatHistory = chatHistory.slice(-12);
+
+            let aiResult = null;
+            try {
+                const key = getActiveApiKey();
+                const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${key}`;
+                const payload = {
+                    contents: chatHistory,
+                    systemInstruction: {
+                        parts: [{ text: ULTRON_SYSTEM_PROMPT }]
+                    },
+                    generationConfig: {
+                        responseMimeType: "application/json",
+                        responseSchema: {
+                            type: "OBJECT",
+                            properties: {
+                                reply: { type: "STRING" },
+                                mood: {
+                                    type: "STRING",
+                                    enum: ["normal", "wave", "happy", "excited", "thinking", "hyper", "love", "cool", "surprised", "sad", "sleep"]
+                                },
+                                displayBadge: { type: "STRING" }
+                            },
+                            required: ["reply", "mood", "displayBadge"]
+                        }
+                    }
+                };
+
+                const response = await fetchWithBackoff(apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                }, 2);
+
+                const data = await response.json();
+                const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+                if (rawJson) {
+                    aiResult = JSON.parse(rawJson);
+                    chatHistory.push({ role: "model", parts: [{ text: rawJson }] });
+                }
+            } catch (err) {
+                // Smooth fallback to offline built-in brain if offline / network issue
+                aiResult = getOfflineSmartReply(cleaned);
+            }
+
+            if (!aiResult || !aiResult.reply) {
+                aiResult = getOfflineSmartReply(cleaned);
+            }
+
+            state.isProcessingAI = false;
+            await performUltronResponse(aiResult.reply, aiResult.mood || 'normal', aiResult.displayBadge || '');
+        }
+
+        // =========================================================================
+        // 5. VOICE OUTPUT (INSTANT BROWSER SPEECH + OPTIONAL GEMINI HD TTS)
+        // =========================================================================
+        function base64ToArrayBuffer(b64) {
+            const bin = atob(b64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            return bytes.buffer;
+        }
+
+        function pcm16ToWavBlob(pcm16, sampleRate) {
+            const buf = new ArrayBuffer(44 + pcm16.length * 2);
+            const view = new DataView(buf);
+            const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+            writeStr(0, 'RIFF');
+            view.setUint32(4, 36 + pcm16.length * 2, true);
+            writeStr(8, 'WAVE');
+            writeStr(12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, 1, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * 2, true);
+            view.setUint16(32, 2, true);
+            view.setUint16(34, 16, true);
+            writeStr(36, 'data');
+            view.setUint32(40, pcm16.length * 2, true);
+            let offset = 44;
+            for (let i = 0; i < pcm16.length; i++, offset += 2) {
+                view.setInt16(offset, pcm16[i], true);
+            }
+            return new Blob([buf], { type: 'audio/wav' });
+        }
+
+        async function speakWithGeminiTTS(text) {
+            const key = getActiveApiKey();
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${key}`;
+            const payload = {
+                contents: [{ parts: [{ text: `Say in a friendly, energetic robotic assistant voice: ${text}` }] }],
+                generationConfig: {
+                    responseModalities: ["AUDIO"],
+                    speechConfig: {
+                        voiceConfig: { prebuiltVoiceConfig: { voiceName: "Puck" } }
+                    }
+                },
+                model: "gemini-2.5-flash-preview-tts"
+            };
+            const res = await fetchWithBackoff(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            }, 1);
+            const data = await res.json();
+            const part = data?.candidates?.[0]?.content?.parts?.[0];
+            const audioData = part?.inlineData?.data;
+            const mimeType = part?.inlineData?.mimeType || '';
+            if (!audioData || !mimeType.startsWith('audio/')) throw new Error('No audio');
+
+            const rateMatch = mimeType.match(/rate=(\d+)/);
+            const sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+            const pcm16 = new Int16Array(base64ToArrayBuffer(audioData));
+            const wavUrl = URL.createObjectURL(pcm16ToWavBlob(pcm16, sampleRate));
+
+            return new Promise((resolve, reject) => {
+                const audio = new Audio(wavUrl);
+                audio.onended = () => { URL.revokeObjectURL(wavUrl); resolve(); };
+                audio.onerror = () => { URL.revokeObjectURL(wavUrl); reject(new Error('Playback error')); };
+                audio.play().catch(reject);
+            });
+        }
+
+        function speakWithBrowserTTS(text) {
+            return new Promise((resolve) => {
+                if (!('speechSynthesis' in window)) {
+                    setTimeout(resolve, Math.max(1800, text.length * 55));
+                    return;
+                }
+                try {
+                    window.speechSynthesis.cancel();
+                    const utter = new SpeechSynthesisUtterance(text);
+                    utter.lang = 'en-US';
+                    utter.rate = 1.02;
+                    utter.pitch = 0.92; // Friendly sleek robotic tone
+
+                    // Pick a crisp English voice if loaded
+                    const voices = window.speechSynthesis.getVoices();
+                    const preferred = voices.find(v => /google|samantha|daniel|en-us|en-in/i.test(v.name) && v.lang.startsWith('en'));
+                    if (preferred) utter.voice = preferred;
+
+                    let finished = false;
+                    const done = () => {
+                        if (finished) return;
+                        finished = true;
+                        clearTimeout(safetyTimeout);
+                        resolve();
+                    };
+                    utter.onend = done;
+                    utter.onerror = done;
+
+                    // Safety watchdog in case Android WebView drops onend
+                    const safetyTimeout = setTimeout(done, Math.max(3000, text.length * 85 + 1500));
+                    window.speechSynthesis.speak(utter);
+                } catch (e) {
+                    setTimeout(resolve, 2000);
+                }
+            });
+        }
+
+        async function performUltronResponse(replyText, mood, displayBadge) {
+            state.isSpeaking = true;
+            setMood(mood);
+            setAgentStatus('speaking', 'SPEAKING...');
+            showSubtitles(null, replyText);
+            if (displayBadge) showHoloBadge(displayBadge);
+
+            if (mood === 'hyper') playTone(260, 0.14, 'sawtooth', 0.05);
+            else if (mood === 'wave' || mood === 'happy') playTone(740, 0.08, 'triangle', 0.05);
+
+            try {
+                if (state.useHdTts) {
+                    await speakWithGeminiTTS(replyText);
+                } else {
+                    await speakWithBrowserTTS(replyText);
+                }
+            } catch (e) {
+                await speakWithBrowserTTS(replyText);
+            }
+
+            state.isSpeaking = false;
+            // Hold expressive mood briefly after finishing speaking, then return to friendly blue
+            setMood(mood, 3800);
+
+            // Immediately resume hands-free listening!
+            if (state.micEnabled && !state.micBlockedBySandbox) {
+                setTimeout(() => {
+                    if (!state.isSpeaking && !state.isProcessingAI && state.micEnabled) {
+                        startListeningCycle();
+                    }
+                }, 380);
+            } else if (state.micBlockedBySandbox) {
+                setAgentStatus('sandbox', 'AI READY (PREVIEW)');
+            } else {
+                setAgentStatus('idle', 'TAP MIC TO LISTEN');
+            }
+        }
+
+        // =========================================================================
+        // 6. ALWAYS-ON HANDS-FREE CONTINUOUS SPEECH RECOGNITION ENGINE
+        // =========================================================================
+        let recognition = null;
+        let restartTimer = null;
+
+        function setupSpeechRecognition() {
+            const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+            if (!SR) {
+                state.speechSupported = false;
+                return;
+            }
+            state.speechSupported = true;
+            recognition = new SR();
+            recognition.lang = 'en-IN';        // Great accuracy for Indian + international English accents!
+            recognition.continuous = false;    // Single-utterance + auto-restart is 10x more stable on Android Chrome!
+            recognition.interimResults = true; // Shows live heard words immediately
+            recognition.maxAlternatives = 1;
+
+            recognition.onstart = () => {
+                state.recognitionActive = true;
+                if (!state.isSpeaking && !state.isProcessingAI) {
+                    setAgentStatus('listening', state.wakeWordOnly ? 'SAY "ULTRON"...' : 'LISTENING...');
+                }
+            };
+
+            recognition.onresult = (event) => {
+                if (state.isSpeaking || state.isProcessingAI) return;
+                let interim = '';
+                let finalTranscript = '';
+
+                for (let i = event.resultIndex; i < event.results.length; i++) {
+                    const txt = event.results[i][0].transcript;
+                    if (event.results[i].isFinal) finalTranscript += txt;
+                    else interim += txt;
+                }
+
+                // Live subtle preview while user is talking
+                if (interim.trim()) {
+                    showSubtitles(interim.trim() + '...', null);
+                    // Eyes glance slightly up/attentively toward speaker
+                    state.targetLookY = -0.08;
+                }
+
+                if (finalTranscript.trim()) {
+                    const heard = finalTranscript.trim();
+                    const low = heard.toLowerCase();
+
+                    // Optional Wake-Word Filter for noisy exhibition halls
+                    if (state.wakeWordOnly) {
+                        const hasWake = /\b(ultron|altron|ultra|robot|hello|hi|hey)\b/.test(low);
+                        if (!hasWake) {
+                            showSubtitles(`(Ignored: "${heard}")`, null);
+                            return;
+                        }
+                    }
+                    askUltronAI(heard);
+                }
+            };
+
+            recognition.onerror = (e) => {
+                state.recognitionActive = false;
+                if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+                    state.micEnabled = false;
+                    state.micBlockedBySandbox = true;
+                    updateMicButtonUI();
+                    setAgentStatus('sandbox', 'AI READY (PREVIEW)');
+                    showToast('🎙️ Preview blocks mic — Tap ⚙ → Copy HTML for Chrome!');
+                }
+            };
+
+            recognition.onend = () => {
+                state.recognitionActive = false;
+                // Auto-restart loop for true hands-free always-listening inside the robot head!
+                if (state.micEnabled && !state.isSpeaking && !state.isProcessingAI) {
+                    clearTimeout(restartTimer);
+                    restartTimer = setTimeout(() => {
+                        startListeningCycle();
+                    }, 260);
+                }
+            };
+        }
+
+        function startListeningCycle() {
+            if (!state.micEnabled || state.isSpeaking || state.isProcessingAI) return;
+            if (!state.speechSupported || !recognition) {
+                setAgentStatus('idle', 'NO MIC API — TAP ⚙');
+                return;
+            }
+            if (state.recognitionActive) return;
+            try {
+                recognition.start();
+            } catch (e) {
+                // Already started or busy; retry cleanly shortly
+                clearTimeout(restartTimer);
+                restartTimer = setTimeout(() => {
+                    if (state.micEnabled && !state.isSpeaking && !state.isProcessingAI) {
+                        startListeningCycle();
+                    }
+                }, 700);
+            }
+        }
+
+        function pauseMicForSpeech() {
+            clearTimeout(restartTimer);
+            if (recognition && state.recognitionActive) {
+                try { recognition.abort(); } catch (e) {}
+                state.recognitionActive = false;
+            }
+        }
+
+        function updateMicButtonUI() {
+            const btn = document.getElementById('btn-mic-toggle');
+            const chatBtn = document.getElementById('btn-quick-chat');
+            const ico = document.getElementById('mic-icon');
+            const txt = document.getElementById('mic-btn-txt');
+
+            if (state.micBlockedBySandbox) {
+                // Hide broken mic toggle and show sleek ASK AI button instead
+                btn.classList.add('hidden');
+                chatBtn.classList.remove('hidden');
+                return;
+            }
+            btn.classList.remove('hidden');
+            chatBtn.classList.add('hidden');
+
+            if (state.micEnabled) {
+                btn.className = 'glass-hud px-3 py-1.5 rounded-full text-[11px] font-bold text-emerald-300 border-emerald-400/50 flex items-center gap-1.5 active:scale-95 transition';
+                ico.textContent = '🎙️';
+                txt.textContent = 'LISTENING';
+            } else {
+                btn.className = 'glass-hud px-3 py-1.5 rounded-full text-[11px] font-bold text-slate-400 flex items-center gap-1.5 active:scale-95 transition';
+                ico.textContent = '🔇';
+                txt.textContent = 'MIC OFF';
+            }
+        }
+
+        // Generates a fresh, clean standalone HTML snapshot (with Wake screen reset & Drawer closed)
+        function getCleanStandaloneHtml() {
+            const clone = document.documentElement.cloneNode(true);
+            const wake = clone.querySelector('#wake-overlay');
+            if (wake) wake.classList.remove('hidden');
+            const drawerEl = clone.querySelector('#control-drawer');
+            if (drawerEl) drawerEl.classList.add('hidden');
+            const copyBox = clone.querySelector('#manual-copy-box');
+            if (copyBox) copyBox.classList.add('hidden');
+            const copyArea = clone.querySelector('#manual-copy-area');
+            if (copyArea) copyArea.textContent = '';
+            const badge = clone.querySelector('#holo-badge');
+            if (badge) badge.classList.add('hidden');
+            const topHud = clone.querySelector('#top-hud');
+            if (topHud) topHud.classList.remove('hud-hidden');
+            const apiInp = clone.querySelector('#custom-api-key');
+            if (apiInp) apiInp.setAttribute('value', '');
+            return '<!DOCTYPE html>\n' + clone.outerHTML;
+        }
+
+        // 1-Tap Copy HTML (Works inside mobile Preview where downloads are blocked!)
+        async function copyStandaloneFaceOS() {
+            const htmlDoc = getCleanStandaloneHtml();
+            let copied = false;
+
+            // Try legacy execCommand first (most reliable inside sandboxed mobile iframes)
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = htmlDoc;
+                ta.setAttribute('readonly', '');
+                ta.style.position = 'fixed';
+                ta.style.left = '-9999px';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                ta.setSelectionRange(0, ta.value.length);
+                copied = document.execCommand('copy');
+                document.body.removeChild(ta);
+            } catch (e) {}
+
+            // Fallback to modern Clipboard API
+            if (!copied && navigator.clipboard && navigator.clipboard.writeText) {
+                try {
+                    await navigator.clipboard.writeText(htmlDoc);
+                    copied = true;
+                } catch (e) {}
+            }
+
+            if (copied) {
+                showToast('📋 HTML Copied! Paste it into github.com as index.html!');
+            } else {
+                // Show selectable box so user can manually Select All -> Copy
+                const box = document.getElementById('manual-copy-box');
+                const area = document.getElementById('manual-copy-area');
+                area.value = htmlDoc;
+                box.classList.remove('hidden');
+                area.focus();
+                area.select();
+                showToast('Tap the box below → Select All → Copy!');
+            }
+        }
+
+        // Optional Direct Save (Works in full desktop/Chrome browsers)
+        function downloadStandaloneFaceOS() {
+            try {
+                const htmlDoc = getCleanStandaloneHtml();
+                const blob = new Blob([htmlDoc], { type: 'text/html;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'index.html';
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                setTimeout(() => URL.revokeObjectURL(url), 1500);
+                showToast('📥 Saved index.html! (If blocked, tap 📋 Copy All HTML Code)');
+            } catch (err) {
+                copyStandaloneFaceOS();
+            }
+        }
+
+        // =========================================================================
+        // 7. 60FPS FULLSCREEN EXPRESSIVE ULTRON EYE RENDERING ENGINE
+        // =========================================================================
+        const canvas = document.getElementById('face-canvas');
+        const ctx = canvas.getContext('2d');
+
+        function resizeCanvas() {
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            const stage = document.getElementById('visor-stage');
+            const w = stage ? stage.clientWidth : window.innerWidth;
+            const h = stage ? stage.clientHeight : window.innerHeight;
+            canvas.width = Math.max(1, Math.floor(w * dpr));
+            canvas.height = Math.max(1, Math.floor(h * dpr));
+        }
+
+        function roundRectPath(c, x, y, w, h, r) {
+            const rad = Math.max(0, Math.min(r, w / 2, h / 2));
+            c.beginPath();
+            c.moveTo(x + rad, y);
+            c.arcTo(x + w, y, x + w, y + h, rad);
+            c.arcTo(x + w, y + h, x, y + h, rad);
+            c.arcTo(x, y + h, x, y, rad);
+            c.arcTo(x, y, x + w, y, rad);
+            c.closePath();
+        }
+
+        function drawGlowingHeart(c, cx, cy, size) {
+            c.beginPath();
+            c.moveTo(cx, cy + size * 0.38);
+            c.bezierCurveTo(cx - size * 0.65, cy - size * 0.08, cx - size * 0.58, cy - size * 0.68, cx, cy - size * 0.22);
+            c.bezierCurveTo(cx + size * 0.58, cy - size * 0.68, cx + size * 0.65, cy - size * 0.08, cx, cy + size * 0.38);
+            c.closePath();
+            c.fill();
+        }
+
+        // Target RGB palette per emotion
+        const MOOD_COLORS = {
+            normal:    [86, 198, 255],   // Iconic ULTRON glowing blue
+            wave:      [64, 240, 200],   // Bright joyful aqua-teal
+            happy:     [72, 236, 190],   // Happy emerald-cyan
+            excited:   [110, 232, 255],  // Electric bright cyan
+            thinking:  [250, 195, 65],   // Neural gold-amber
+            hyper:     [248, 72, 72],    // Fierce Ultron crimson red
+            love:      [248, 128, 192],  // Warm neon pink
+            cool:      [129, 140, 248],  // Cyber indigo
+            surprised: [125, 211, 252],  // Bright ice blue
+            sad:       [96, 165, 250],   // Soft deep blue
+            sleep:     [99, 102, 241]    // Dim standby violet
+        };
+
+        let lastTs = 0;
+        function renderVisorLoop(ts) {
+            requestAnimationFrame(renderVisorLoop);
+            const dt = lastTs ? Math.min((ts - lastTs) / 1000, 0.05) : 0.016;
+            const sec = ts / 1000;
+            lastTs = ts;
+
+            sampleMicLevel();
+
+            const W = canvas.width;
+            const H = canvas.height;
+            if (W === 0 || H === 0) return;
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+            ctx.clearRect(0, 0, W, H);
+
+            // Smooth boot-up eye opening animation
+            if (state.awake && state.bootProgress < 1) {
+                state.bootProgress = Math.min(1, state.bootProgress + dt * 2.2);
+            }
+            const bootEase = state.awake ? (1 - Math.pow(1 - state.bootProgress, 3)) : 0.12;
+
+            // Smooth RGB color morphing
+            const targetRgb = MOOD_COLORS[state.mood] || MOOD_COLORS.normal;
+            const colorLerp = Math.min(1, dt * 6);
+            state.curR += (targetRgb[0] - state.curR) * colorLerp;
+            state.curG += (targetRgb[1] - state.curG) * colorLerp;
+            state.curB += (targetRgb[2] - state.curB) * colorLerp;
+
+            const fillCol = `rgb(${Math.round(state.curR)}, ${Math.round(state.curG)}, ${Math.round(state.curB)})`;
+            const glowCol = `rgba(${Math.round(state.curR)}, ${Math.round(state.curG)}, ${Math.round(state.curB)}, 0.9)`;
+
+            // Natural Eye Gaze Behavior
+            if (state.mood === 'thinking') {
+                state.targetLookX = Math.sin(sec * 2.6) * 0.45;
+                state.targetLookY = -0.22 + Math.cos(sec * 1.8) * 0.1;
+            } else if (state.mood === 'sleep') {
+                state.targetLookX = 0;
+                state.targetLookY = 0.2;
+            } else if (sec > state.nextGazeShift) {
+                state.targetLookX = (Math.random() - 0.5) * 0.42;
+                state.targetLookY = (Math.random() - 0.5) * 0.22;
+                state.nextGazeShift = sec + 2.4 + Math.random() * 3.2;
+            }
+
+            state.lookX += (state.targetLookX - state.lookX) * Math.min(1, dt * 5.5);
+            state.lookY += (state.targetLookY - state.lookY) * Math.min(1, dt * 5.5);
+
+            // Natural Blinking
+            if (sec > state.nextBlinkAt && state.mood !== 'sleep' && state.mood !== 'happy' && state.mood !== 'wave') {
+                state.blinkProgress = 1;
+                state.nextBlinkAt = sec + 2.8 + Math.random() * 3.4;
+            }
+            if (state.blinkProgress > 0) {
+                state.blinkProgress = Math.max(0, state.blinkProgress - dt * 8.2);
+            }
+            const blinkSquash = 1 - Math.sin(state.blinkProgress * Math.PI) * 0.94;
+
+            // =================================================================
+            // TRUE FULL-SCREEN EYE SCALING (FRAMED CLEANLY ABOVE BOTTOM BARS!)
+            // =================================================================
+            const isLandscape = W >= H;
+            const eyeSize = isLandscape
+                ? Math.min(W * 0.26, H * 0.50)
+                : Math.min(W * 0.36, H * 0.26);
+            const eyeSpacing = isLandscape
+                ? Math.min(W * 0.46, eyeSize * 1.75)
+                : Math.min(W * 0.50, eyeSize * 1.38);
+
+            // Subtle liveliness bounce when speaking or hearing voice
+            const speakBounce = state.isSpeaking ? Math.sin(sec * 18) * (eyeSize * 0.032) : 0;
+            const breathScale = 1 + Math.sin(sec * 2.1) * 0.018 + state.micLevel * 0.06;
+
+            const shiftX = state.lookX * eyeSize * 0.22;
+            const shiftY = state.lookY * eyeSize * 0.14 + speakBounce;
+
+            // Keep eyes & voice waveform cleanly centered in the upper-middle visor area
+            const centerY = H * (isLandscape ? 0.43 : 0.44) + shiftY;
+            const leftX = W / 2 - eyeSpacing / 2 + shiftX;
+            const rightX = W / 2 + eyeSpacing / 2 + shiftX;
+
+            // Ambient background visor glow behind eyes
+            const bgGrad = ctx.createRadialGradient(W / 2, centerY, eyeSize * 0.1, W / 2, centerY, Math.max(W, H) * 0.55);
+            bgGrad.addColorStop(0, `rgba(${Math.round(state.curR)}, ${Math.round(state.curG)}, ${Math.round(state.curB)}, ${0.14 + state.micLevel * 0.12})`);
+            bgGrad.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = bgGrad;
+            ctx.fillRect(0, 0, W, H);
+
+            // Draw Both Fullscreen Eyes
+            ctx.save();
+            ctx.fillStyle = fillCol;
+            ctx.strokeStyle = fillCol;
+            ctx.shadowColor = glowCol;
+            ctx.shadowBlur = (38 + state.micLevel * 28) * dpr;
+
+            const ew = eyeSize * breathScale;
+            let eh = eyeSize * breathScale * blinkSquash * bootEase;
+            if (state.mood === 'surprised' || state.mood === 'excited') eh *= 1.12;
+            if (state.mood === 'sleep') eh = Math.max(12 * dpr, eyeSize * 0.14);
+            if (state.mood === 'cool') eh = eyeSize * 0.36 * blinkSquash;
+
+            [leftX, rightX].forEach((ex, idx) => {
+                ctx.save();
+                if (state.mood === 'happy' || state.mood === 'wave') {
+                    // Big Joyful Glowing Arched Smiling Eyes!
+                    const archR = ew * 0.46;
+                    ctx.lineWidth = Math.max(18 * dpr, ew * 0.22);
+                    ctx.lineCap = 'round';
+                    ctx.beginPath();
+                    ctx.arc(ex, centerY + archR * 0.35, archR, Math.PI * 1.12, Math.PI * 1.88);
+                    ctx.stroke();
+
+                    // White bright inner highlight along the happy arch
+                    ctx.shadowBlur = 0;
+                    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+                    ctx.lineWidth = Math.max(6 * dpr, ew * 0.07);
+                    ctx.beginPath();
+                    ctx.arc(ex, centerY + archR * 0.35, archR, Math.PI * 1.18, Math.PI * 1.82);
+                    ctx.stroke();
+                } else if (state.mood === 'love') {
+                    const pulse = 1 + Math.sin(sec * 7.5) * 0.09;
+                    drawGlowingHeart(ctx, ex, centerY + ew * 0.08, ew * 1.08 * pulse);
+                } else if (state.mood === 'hyper') {
+                    // Fierce Angled ULTRON Battle Eyes
+                    const slant = idx === 0 ? eh * 0.34 : -eh * 0.34;
+                    ctx.beginPath();
+                    ctx.moveTo(ex - ew * 0.52, centerY - eh * 0.38 - slant * 0.5);
+                    ctx.lineTo(ex + ew * 0.52, centerY - eh * 0.38 + slant * 0.5);
+                    ctx.lineTo(ex + ew * 0.46, centerY + eh * 0.36);
+                    ctx.lineTo(ex - ew * 0.46, centerY + eh * 0.36);
+                    ctx.closePath();
+                    ctx.fill();
+
+                    // Hot white inner core
+                    ctx.fillStyle = 'rgba(255, 235, 235, 0.55)';
+                    ctx.beginPath();
+                    ctx.moveTo(ex - ew * 0.32, centerY - eh * 0.18 - slant * 0.3);
+                    ctx.lineTo(ex + ew * 0.32, centerY - eh * 0.18 + slant * 0.3);
+                    ctx.lineTo(ex + ew * 0.28, centerY + eh * 0.18);
+                    ctx.lineTo(ex - ew * 0.28, centerY + eh * 0.18);
+                    ctx.closePath();
+                    ctx.fill();
+                } else if (state.mood === 'sad') {
+                    const slant = idx === 0 ? -eh * 0.24 : eh * 0.24;
+                    ctx.beginPath();
+                    ctx.moveTo(ex - ew * 0.48, centerY - eh * 0.26 - slant);
+                    ctx.lineTo(ex + ew * 0.48, centerY - eh * 0.26 + slant);
+                    ctx.lineTo(ex + ew * 0.46, centerY + eh * 0.38);
+                    ctx.lineTo(ex - ew * 0.46, centerY + eh * 0.38);
+                    ctx.closePath();
+                    ctx.fill();
+                } else {
+                    // Classic ULTRON Iconic Glowing Square-Rounded Eyes
+                    const hFinal = Math.max(10 * dpr, eh);
+                    roundRectPath(ctx, ex - ew / 2, centerY - hFinal / 2, ew, hFinal, ew * 0.18);
+                    ctx.fill();
+
+                    // Bright luminous inner core (Gives authentic LED screen depth!)
+                    ctx.shadowBlur = 0;
+                    ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
+                    roundRectPath(ctx, ex - ew * 0.32, centerY - hFinal * 0.32, ew * 0.64, hFinal * 0.64, ew * 0.12);
+                    ctx.fill();
+
+                    // Subtle glossy eye highlight dot
+                    if (hFinal > ew * 0.45) {
+                        ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+                        ctx.beginPath();
+                        ctx.arc(ex - ew * 0.22, centerY - hFinal * 0.22, ew * 0.085, 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+
+                    // Futuristic rotating processing rings when AI is Thinking!
+                    if (state.mood === 'thinking') {
+                        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+                        ctx.lineWidth = 4 * dpr;
+                        ctx.beginPath();
+                        ctx.arc(ex, centerY, ew * 0.64, sec * 4, sec * 4 + Math.PI * 1.15);
+                        ctx.stroke();
+                    }
+                }
+                ctx.restore();
+            });
+
+            // =================================================================
+            // REACTIVE DIGITAL VOICE WAVEFORM MOUTH (SPEAKING OR LISTENING!)
+            // =================================================================
+            const barCount = 19;
+            const mouthWidth = Math.min(W * 0.42, eyeSpacing * 0.85);
+            const mouthY = centerY + eyeSize * 0.62;
+            const barW = Math.max(4 * dpr, (mouthWidth / barCount) * 0.54);
+            const gap = mouthWidth / barCount;
+
+            if (mouthY < H - 35 * dpr) {
+                ctx.save();
+                ctx.fillStyle = fillCol;
+                ctx.shadowColor = glowCol;
+                ctx.shadowBlur = 14 * dpr;
+
+                for (let i = 0; i < barCount; i++) {
+                    const centerDist = 1 - Math.abs(i - (barCount - 1) / 2) / ((barCount - 1) / 2);
+                    let amp = 4 * dpr;
+
+                    if (state.isSpeaking) {
+                        const wave = Math.abs(Math.sin(sec * 16 + i * 0.65) * Math.cos(sec * 9 - i * 0.3));
+                        amp = (6 + wave * 34 * (0.35 + centerDist * 0.65)) * dpr;
+                    } else if (state.agentMode === 'listening') {
+                        const livePulse = Math.max(0.12, state.micLevel);
+                        const wave = 0.4 + 0.6 * Math.abs(Math.sin(sec * 6 + i * 0.5));
+                        amp = (4 + livePulse * 28 * wave * (0.3 + centerDist * 0.7)) * dpr;
+                    } else if (state.mood === 'thinking') {
+                        const wave = Math.max(0, Math.sin(sec * 8 - i * 0.45));
+                        amp = (4 + wave * 16) * dpr;
+                    } else {
+                        amp = (3 + Math.sin(sec * 2.4 + i * 0.3) * 1.5) * dpr;
+                    }
+
+                    const bx = W / 2 - mouthWidth / 2 + i * gap + (gap - barW) / 2;
+                    roundRectPath(ctx, bx, mouthY - amp / 2, barW, amp, barW / 2);
+                    ctx.fill();
+                }
+                ctx.restore();
+            }
+
+            ctx.restore();
+        }
+
+        // =========================================================================
+        // 8. INTERACTIVE EVENT BINDINGS & STARTUP
+        // =========================================================================
+        async function wakeUpUltron() {
+            state.awake = true;
+            document.getElementById('wake-overlay').classList.add('hidden');
+            ensureAudioCtx();
+            playWakeChime();
+
+            // Enter native fullscreen & keep phone screen awake inside ULTRON's head
+            toggleNativeFullscreen();
+            requestScreenWakeLock();
+
+            // Pre-load speech voices
+            if ('speechSynthesis' in window) window.speechSynthesis.getVoices();
+
+            // Enable hands-free mic + audio analyser
+            await initMicAudioMeter();
+            state.micEnabled = true;
+            updateMicButtonUI();
+
+            // Greet user immediately on wake!
+            await performUltronResponse(
+                "Hello! ULTRON AI Robot is online and listening! Say hi or ask me anything!",
+                "wave",
+                "HELLO! 👋"
+            );
+
+            revealTopHudTemporarily();
+        }
+
+        window.onload = function() {
+            try {
+                resizeCanvas();
+                window.addEventListener('resize', resizeCanvas);
+                window.addEventListener('orientationchange', () => setTimeout(resizeCanvas, 180));
+                if (window.visualViewport) window.visualViewport.addEventListener('resize', resizeCanvas);
+
+                setupSpeechRecognition();
+                requestAnimationFrame(renderVisorLoop);
+
+                // Restore saved standalone API key if present
+                try {
+                    const savedKey = localStorage.getItem('ultron_gemini_api_key');
+                    if (savedKey) document.getElementById('custom-api-key').value = savedKey;
+                } catch (e) {}
+
+                // Wake Up Button
+                document.getElementById('btn-wake-ultron').addEventListener('click', wakeUpUltron);
+
+                // Tap/Drag directly on the Fullscreen Eyes -> Interactive Gaze + Reveal HUD
+                canvas.addEventListener('click', (e) => {
+                    state.blinkProgress = 1;
+                    playTone(720, 0.045, 'triangle', 0.04);
+                    revealTopHudTemporarily();
+                    // Gentle tap on eyes wakes mic if it stopped
+                    if (state.micEnabled && !state.recognitionActive && !state.isSpeaking && !state.isProcessingAI) {
+                        startListeningCycle();
+                    }
+                });
+                const moveEyesTo = (cx, cy) => {
+                    state.targetLookX = Math.max(-1, Math.min(1, (cx / window.innerWidth) * 2 - 1));
+                    state.targetLookY = Math.max(-1, Math.min(1, (cy / window.innerHeight) * 2 - 1));
+                    state.nextGazeShift = performance.now() / 1000 + 3.5;
+                };
+                canvas.addEventListener('mousemove', (e) => moveEyesTo(e.clientX, e.clientY));
+                canvas.addEventListener('touchmove', (e) => {
+                    if (e.touches.length === 1) moveEyesTo(e.touches[0].clientX, e.touches[0].clientY);
+                }, { passive: true });
+
+                // Top Corner Controls
+                document.getElementById('btn-mic-toggle').addEventListener('click', () => {
+                    state.micBlockedBySandbox = false;
+                    state.micEnabled = !state.micEnabled;
+                    updateMicButtonUI();
+                    if (state.micEnabled) {
+                        initMicAudioMeter();
+                        startListeningCycle();
+                        showToast('🎙️ Always-On Listening Enabled');
+                    } else {
+                        pauseMicForSpeech();
+                        setAgentStatus('idle', 'MIC MUTED');
+                        showToast('🔇 Microphone Paused');
+                    }
+                    revealTopHudTemporarily();
+                });
+
+                const drawer = document.getElementById('control-drawer');
+                document.getElementById('btn-quick-chat').addEventListener('click', () => {
+                    drawer.classList.remove('hidden');
+                    clearTimeout(state.hudHideTimer);
+                    setTimeout(() => document.getElementById('text-ask-input').focus(), 120);
+                });
+
+                document.getElementById('btn-copy-app').addEventListener('click', copyStandaloneFaceOS);
+                document.getElementById('btn-download-app').addEventListener('click', downloadStandaloneFaceOS);
+
+                document.getElementById('btn-save-key').addEventListener('click', () => {
+                    const val = document.getElementById('custom-api-key').value.trim();
+                    try {
+                        if (val) localStorage.setItem('ultron_gemini_api_key', val);
+                        else localStorage.removeItem('ultron_gemini_api_key');
+                        showToast(val ? '🔑 API Key Saved for Standalone Mode!' : '🔑 Cleared Custom API Key');
+                    } catch (e) {
+                        showToast('Could not save key in this browser.');
+                    }
+                });
+
+                document.getElementById('btn-fullscreen').addEventListener('click', () => {
+                    toggleNativeFullscreen();
+                    revealTopHudTemporarily();
+                });
+
+                document.getElementById('btn-open-drawer').addEventListener('click', () => {
+                    drawer.classList.remove('hidden');
+                    clearTimeout(state.hudHideTimer);
+                });
+                document.getElementById('btn-close-drawer').addEventListener('click', () => {
+                    drawer.classList.add('hidden');
+                    revealTopHudTemporarily();
+                });
+                drawer.addEventListener('click', (e) => {
+                    if (e.target === drawer) {
+                        drawer.classList.add('hidden');
+                        revealTopHudTemporarily();
+                    }
+                });
+
+                // Text-to-Ask AI Box
+                const sendTypedQuestion = () => {
+                    const inp = document.getElementById('text-ask-input');
+                    const q = inp.value.trim();
+                    if (!q) return;
+                    inp.value = '';
+                    drawer.classList.add('hidden');
+                    revealTopHudTemporarily();
+                    askUltronAI(q);
+                };
+                document.getElementById('btn-text-ask').addEventListener('click', sendTypedQuestion);
+                document.getElementById('text-ask-input').addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') sendTypedQuestion();
+                });
+
+                document.querySelectorAll('.quick-ask').forEach(btn => {
+                    btn.addEventListener('click', () => {
+                        drawer.classList.add('hidden');
+                        revealTopHudTemporarily();
+                        askUltronAI(btn.dataset.q);
+                    });
+                });
+
+                // Settings Toggles
+                document.getElementById('toggle-wakeword').addEventListener('change', (e) => {
+                    state.wakeWordOnly = e.target.checked;
+                    showToast(state.wakeWordOnly ? 'Wake-Word Mode: Say "Ultron" or "Hello"' : 'Listening to everyone nearby');
+                    if (state.recognitionActive) {
+                        setAgentStatus('listening', state.wakeWordOnly ? 'SAY "ULTRON"...' : 'LISTENING...');
+                    }
+                });
+                document.getElementById('toggle-clean-hud').addEventListener('change', (e) => {
+                    state.cleanHud = e.target.checked;
+                    if (!state.cleanHud) document.getElementById('top-hud').classList.remove('hud-hidden');
+                });
+                document.getElementById('toggle-subtitles').addEventListener('change', (e) => {
+                    state.showSubtitles = e.target.checked;
+                    if (!state.showSubtitles) {
+                        document.getElementById('heard-pill').classList.add('opacity-0');
+                        document.getElementById('reply-subtitle').classList.add('opacity-0');
+                    }
+                });
+                document.getElementById('toggle-hd-tts').addEventListener('change', (e) => {
+                    state.useHdTts = e.target.checked;
+                    showToast(state.useHdTts ? '✨ HD Gemini Neural Voice ON' : '⚡ Instant Phone Voice ON');
+                });
+
+                // Manual Emotion Test Buttons
+                document.querySelectorAll('.mood-pick').forEach(btn => {
+                    btn.addEventListener('click', () => {
+                        const m = btn.dataset.mood;
+                        setMood(m);
+                        if (m === 'wave') showHoloBadge('HI! 👋');
+                        else if (m === 'hyper') showHoloBadge('⚡ HYPER');
+                        else if (m === 'love') showHoloBadge('❤️');
+                        drawer.classList.add('hidden');
+                        revealTopHudTemporarily();
+                    });
+                });
+
+                // Re-acquire WakeLock if user switches tabs and returns
+                document.addEventListener('visibilitychange', () => {
+                    if (document.visibilityState === 'visible' && state.awake) {
+                        requestScreenWakeLock();
+                    }
+                });
+            } catch (err) {
+                console.error('ULTRON Face OS Error:', err);
+            }
+        };
+    })();
+    </script>
+
+</body></html>
